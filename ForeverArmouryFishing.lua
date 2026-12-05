@@ -19,11 +19,20 @@ local DEFAULTS = {
 
 -- lures, best first: item id, Fishing skill needed to use it
 local LURES = { { 6533, 100 }, { 6532, 100 }, { 7307, 100 }, { 6530, 50 }, { 6811, 50 }, { 6529, 0 } }
--- foods that give Fishing skill, best first: item id, level needed
-local FOODS = { { 8957, 45 }, { 13930, 35 }, { 4594, 25 }, { 4593, 15 }, { 5476, 5 }, { 6316, 5 } }
+-- foods that give Fishing skill in WoW Forever (as Well Fed, for 15 minutes), best first: item id, level needed
+local FOODS = {
+  { 8957, 45 },     -- Spinefin Halibut        +18
+  { 13930, 35 },    -- Filet of Redgill        +18
+  { 4594, 25 },     -- Rockscale Cod           +12
+  { 4593, 15 },     -- Bristle Whisker Catfish +8
+  { 5476, 5 },      -- Fillet of Frenzy        +5
+  { 6316, 5 },      -- Loch Frenzy Delight     +3
+}
 local LURE_BONUS = { [263] = 25, [264] = 50, [265] = 75, [266] = 100 }   -- by the pole's lure enchant
 local WELL_FED = "Well Fed"
-local EAT_SECONDS = 11          -- the buff comes after 10 seconds of eating
+local EATING = "Food"           -- the buff you have while you sit and eat
+local EAT_SECONDS = 10          -- Well Fed comes after 10 seconds of eating
+local EAT_GRACE = 3             -- after the press, how long the eating buff has to show up
 
 local function spellName(id)
   return (C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(id)) or (GetSpellInfo and GetSpellInfo(id))
@@ -37,9 +46,21 @@ local function say(msg) print("|cff66c2ffForeverArmoury Fishing:|r " .. msg) end
 -- game helpers
 ------------------------------------------------------------------------
 local function cvarGet(n) return (C_CVar and C_CVar.GetCVar and C_CVar.GetCVar(n)) or (GetCVar and GetCVar(n)) end
+-- "10" and "10.000000" are the same setting
+local function cvarSame(a, b)
+  return a == b or (tonumber(a) ~= nil and tonumber(a) == tonumber(b))
+end
+-- true when the setting now has the value
 local function cvarSet(n, v)
-  if v == nil or cvarGet(n) == nil then return end
+  if v == nil or cvarGet(n) == nil then return false end
   if C_CVar and C_CVar.SetCVar then pcall(C_CVar.SetCVar, n, tostring(v)) else pcall(SetCVar, n, tostring(v)) end
+  return cvarSame(cvarGet(n), tostring(v))
+end
+local function deepCopy(t)
+  if type(t) ~= "table" then return t end
+  local out = {}
+  for k, v in pairs(t) do out[k] = deepCopy(v) end
+  return out
 end
 local function itemCount(id)
   return (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(id)) or (GetItemCount and GetItemCount(id)) or 0
@@ -221,10 +242,11 @@ lureBtn:SetAttribute("type", "macro")
 local foodBtn = secureButton("ForeverArmouryFishingFood")
 foodBtn:SetAttribute("type", "macro")
 local waitBtn = CreateFrame("Button", "ForeverArmouryFishingWait", UIParent)   -- does nothing: the key while you eat
-waitBtn:RegisterForClicks("AnyUp")
 
 local channeling = false
-local eatUntil               -- eating: the key waits until this moment
+local eatPressedAt           -- a meal is on: when the key ate (nil: not eating)
+local eatStartedAt           -- when the eating buff showed up
+local eatSeenAt              -- when the eating buff was last seen
 local applying = false       -- a lure is going on
 
 -- A sound when a lure or a meal starts and another when it is done, on the Master channel so they
@@ -238,21 +260,63 @@ local function cue(kind)
   pcall(PlaySound, SOUNDS[name] or SOUNDS[CUES[kind]], "Master")
 end
 local mode                   -- what the key does now: "bobber", "lure", "food", "wait", "cast" or nil
-local savedCVars
-local refresh                -- the window's redraw, set further down
+local refresh                -- asks for the window to be redrawn, set further down
 
+-- The key picks up the bobber with "interact with target", which only reaches objects the game
+-- soft-targets. The game's defaults have that off (SoftTargetInteract 0), only straight ahead
+-- (Arc 0) and only out to 10 yards, and a bobber lands further out than that. So while the line is
+-- out these are turned on, and your own settings are put back when it comes in.
+-- Your settings are kept in the saved variables, not just in memory, so that after a crash or a
+-- disconnect mid-cast they are put back at the next login. Some of these settings can't be changed
+-- in a fight: then they go back when the fight ends.
 local SOFT = { SoftTargetInteract = 3, SoftTargetInteractArc = 2, SoftTargetInteractRange = 30,
                SoftTargetIconGameObject = 1, SoftTargetIconInteract = 1 }
 local function softTarget(on)
+  if not DB then return end
   if on then
-    if not savedCVars then
-      savedCVars = {}
-      for n in pairs(SOFT) do savedCVars[n] = cvarGet(n) end
+    if InCombatLockdown() then return end
+    if not DB.savedCVars then
+      DB.savedCVars = {}
+      for n in pairs(SOFT) do DB.savedCVars[n] = cvarGet(n) end
     end
     for n, v in pairs(SOFT) do cvarSet(n, v) end
-  elseif savedCVars then
-    for n, v in pairs(savedCVars) do cvarSet(n, v) end
-    savedCVars = nil
+  elseif DB.savedCVars then
+    if InCombatLockdown() then return end    -- PLAYER_REGEN_ENABLED tries again
+    local all = true
+    for n, v in pairs(DB.savedCVars) do
+      if not cvarSet(n, v) then all = false end
+    end
+    if all then DB.savedCVars = nil end      -- otherwise kept, to try again later
+  end
+end
+
+-- The meal is followed by its buffs: the key waits while the eating buff is on and Well Fed hasn't
+-- come yet. Well Fed ends the wait (casting then stops the eating, which no longer matters). The
+-- eating buff gone without Well Fed means you stood up or moved: the next press eats again. A food
+-- that was eaten the full 10 seconds and gave no Well Fed, or that never went down, counts against it.
+local foodTries = 0
+local function foodFailed()
+  foodTries = foodTries + 1
+  if foodTries >= 2 then
+    skipFood = true
+    say("no Well Fed buff after eating twice, so the key leaves food alone. /faf food auto to try again.")
+  end
+end
+local function eatCheck()
+  if not eatPressedAt then return end
+  local now = GetTime()
+  if hasBuff(WELL_FED) then
+    eatPressedAt, eatStartedAt, foodTries = nil, nil, 0
+    cue("done")
+  elseif hasBuff(EATING) then
+    eatStartedAt = eatStartedAt or now
+    eatSeenAt = now
+  elseif eatStartedAt then
+    if eatSeenAt - eatStartedAt >= EAT_SECONDS + 1 then foodFailed() end   -- ate long enough for it
+    eatPressedAt, eatStartedAt = nil, nil                                   -- otherwise only interrupted
+  elseif now - eatPressedAt > EAT_GRACE then
+    foodFailed()                                                      -- never started eating
+    eatPressedAt = nil
   end
 end
 
@@ -265,17 +329,14 @@ local function update()
     return
   end
   local key = DB.key
-  if eatUntil and GetTime() >= eatUntil then
-    eatUntil = nil
-    if hasBuff(WELL_FED) then cue("done") end
-  end
+  eatCheck()
   if channeling then
     mode = "bobber"
     softTarget(true)      -- the bobber has to be the thing the interact key reaches
     SetOverrideBinding(owner, true, key, "INTERACTTARGET")
   else
     local lure = not lureOn() and pickLure()
-    local food = not lure and not eatUntil and not hasBuff(WELL_FED) and pickFood()
+    local food = not lure and not eatPressedAt and not hasBuff(WELL_FED) and pickFood()
     if lure then
       mode = "lure"
       lureBtn:SetAttribute("macrotext", "/use item:" .. lure .. "\n/use 16")
@@ -284,7 +345,7 @@ local function update()
       mode = "food"
       foodBtn:SetAttribute("macrotext", "/use item:" .. food)
       SetOverrideBindingClick(owner, true, key, "ForeverArmouryFishingFood")
-    elseif eatUntil then
+    elseif eatPressedAt then
       mode = "wait"
       SetOverrideBindingClick(owner, true, key, "ForeverArmouryFishingWait")
     else
@@ -295,9 +356,20 @@ local function update()
   if refresh then refresh() end
 end
 
+-- Actions happen on the key press. The buttons get a click when the key goes down and another when
+-- it comes up, and the game's own secure buttons act on the down one while "cast on key down"
+-- (ActionButtonUseKeyDown) is on, as it is by default. The scripts below only note the click that
+-- acts, so that the other one is ignored.
+local function actingClick(down)
+  local keyDown = cvarGet("ActionButtonUseKeyDown")
+  if keyDown == nil then return true end           -- an older client: the first click is the one
+  return (down and true or false) == (keyDown ~= "0")
+end
+
 -- a lure that keeps failing (wrong skill, an error) must not hold the key for good
 local lureTries, lureAt = 0, 0
-lureBtn:SetScript("PreClick", function()
+lureBtn:SetScript("PreClick", function(_, _, down)
+  if not actingClick(down) then return end
   local now = GetTime()
   if now - lureAt < 7 then return end       -- the same try: putting a lure on takes a few seconds
   lureAt = now
@@ -312,32 +384,21 @@ lureBtn:SetScript("PreClick", function()
   end
 end)
 
-local foodTries = 0
-foodBtn:SetScript("PreClick", function()
-  if eatUntil then return end
-  eatUntil = GetTime() + EAT_SECONDS
+foodBtn:SetScript("PreClick", function(_, _, down)
+  if not actingClick(down) or eatPressedAt then return end
+  eatPressedAt, eatStartedAt = GetTime(), nil
   cue("start")
   C_Timer.After(0.1, update)
-  C_Timer.After(EAT_SECONDS + 0.3, function()
-    if not hasBuff(WELL_FED) then
-      foodTries = foodTries + 1
-      if foodTries >= 2 then
-        skipFood = true
-        say("no Well Fed buff after eating twice, so the key leaves food alone. /faf food auto to try again.")
-      end
-    else
-      foodTries = 0
-    end
-    update()
-  end)
 end)
 
 local waitSaid = 0
+waitBtn:RegisterForClicks("AnyDown")
 waitBtn:SetScript("OnClick", function()
   local now = GetTime()
-  if eatUntil and now - waitSaid > 3 then
+  if eatPressedAt and now - waitSaid > 3 then
     waitSaid = now
-    say(("eating, %d seconds to go."):format(math.max(0, math.ceil(eatUntil - now))))
+    local left = EAT_SECONDS - (now - (eatStartedAt or now))
+    say(("eating, %d seconds to Well Fed."):format(math.max(0, math.ceil(left))))
   end
 end)
 
@@ -347,7 +408,7 @@ end)
 local function S() return DB.session end
 
 local function sessionReset()
-  DB.session = { state = "idle", elapsed = 0, casts = 0, catches = 0, away = 0, fish = {} }
+  DB.session = deepCopy(DEFAULTS.session)
 end
 
 local RECENT = 7        -- how many kinds of fish the icon row shows
@@ -435,9 +496,16 @@ local function money(copper)
   if GetCoinTextureString then return GetCoinTextureString(copper) end
   return ("%dg %ds %dc"):format(math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100)
 end
+-- The prices are looked up again only when the catch changes, or every 30 seconds for new scans.
+local VALUE_EVERY = 30
+local valueKey, valueAt, valueTotal, valueVendor
 local function sessionValue()
   local api = Auctionator and Auctionator.API and Auctionator.API.v1
   if not (api and api.GetAuctionPriceByItemLink) then return nil end
+  local count, kinds = 0, 0
+  for _, f in pairs(S().fish) do count, kinds = count + f.n, kinds + 1 end
+  local key = tostring(S()) .. ":" .. count .. ":" .. kinds
+  if key == valueKey and GetTime() - valueAt < VALUE_EVERY then return valueTotal, valueVendor end
   local total, vendor = 0, 0
   for _, f in pairs(S().fish) do
     local ok, price = pcall(api.GetAuctionPriceByItemLink, ADDON, f.link)
@@ -449,6 +517,7 @@ local function sessionValue()
       vendor = vendor + 1
     end
   end
+  valueKey, valueAt, valueTotal, valueVendor = key, GetTime(), total, vendor
   return total, vendor
 end
 
@@ -471,12 +540,18 @@ local function lureClock()
     P.food:SetText(("Food %d:%02d"):format(math.floor(sec / 60), sec % 60))
     if sec < 60 then P.food:SetTextColor(1, 0.35, 0.3) else P.food:SetTextColor(0.5, 0.9, 0.5) end
   else
-    P.food:SetText(eatUntil and "Eating" or "No food")
+    P.food:SetText(eatPressedAt and "Eating" or "No food")
     P.food:SetTextColor(0.6, 0.6, 0.6)
   end
 end
 
-refresh = function()
+-- Many events ask for a redraw, several a second when busy, and a redraw reads tooltips and prices:
+-- refresh() only asks, and the window is drawn at most every REDRAW_EVERY seconds.
+local REDRAW_EVERY = 0.25
+local redrawWanted = false
+refresh = function() redrawWanted = true end
+
+local function redraw()
   if not win or not win:IsShown() then return end
   local s = S()
   P.time:SetText(clock(s.elapsed))
@@ -693,31 +768,35 @@ local function build()
     P.lines[i] = l
   end
 
-  -- the clock, and once a second a look at the lure and the food buff
-  local tick, lureWas, fedWas = 0, nil, nil
+  -- the clock, the waiting redraw, and once a second a look at the lure and the food buff
+  local tick, sinceDraw, lureWas, fedWas = 0, 0, nil, nil
   local driver = CreateFrame("Frame")
   driver:SetScript("OnUpdate", function(_, dt)
     local s = S()
     if s.state == "running" then s.elapsed = s.elapsed + dt end
+    sinceDraw = sinceDraw + dt
+    if redrawWanted and sinceDraw >= REDRAW_EVERY then
+      redrawWanted, sinceDraw = false, 0
+      redraw()
+    end
     tick = tick + dt
     if tick < 1 then return end
     tick = 0
     local lure, fed = lureOn(), hasBuff(WELL_FED)
-    if lure ~= lureWas or fed ~= fedWas or (eatUntil and GetTime() >= eatUntil) then
+    if lure ~= lureWas or fed ~= fedWas or eatPressedAt then    -- while eating: every second
       if lure then
         lureTries = 0
         if applying then applying = false; cue("done") end
       end
-      if fed and eatUntil then eatUntil = nil; cue("done") end
       lureWas, fedWas = lure, fed
-      if not channeling then update() end
+      if not channeling then update() end    -- update() looks at the meal
     end
     if win:IsShown() then P.time:SetText(clock(s.elapsed)); lureClock() end
   end)
 end
 
 local function show(v)
-  if v then win:Show(); refresh() else win:Hide() end
+  if v then win:Show(); redraw() else win:Hide() end
 end
 
 ------------------------------------------------------------------------
@@ -726,6 +805,7 @@ end
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 local poleWas = false
+local keyDownSaid = false
 
 -- "Your fish got away!": whichever way the game says it (an event, or the line in the middle of
 -- the screen), counted once
@@ -760,7 +840,7 @@ ev:SetScript("OnEvent", function(_, e, a1, a2, a3)
     if a1 ~= ADDON then return end
     ForeverArmouryFishingDB = ForeverArmouryFishingDB or {}
     DB = ForeverArmouryFishingDB
-    for k, v in pairs(DEFAULTS) do if DB[k] == nil then DB[k] = v end end
+    for k, v in pairs(DEFAULTS) do if DB[k] == nil then DB[k] = deepCopy(v) end end
     if type(DB.session) ~= "table" or type(DB.session.fish) ~= "table" then sessionReset() end
     if S().recent and S().recent[1] and not S().recent[1].name then S().recent = nil end   -- the row as it was kept before
     if DB.v ~= 2 then      -- earlier versions stopped the session at every reload: let the next cast pick it up
@@ -776,8 +856,13 @@ ev:SetScript("OnEvent", function(_, e, a1, a2, a3)
                             "UNIT_AURA" }) do pcall(ev.RegisterUnitEvent, ev, name, "player") end
   elseif e == "PLAYER_ENTERING_WORLD" then
     C_Timer.After(1, function()
+      if not channeling then softTarget(false) end   -- settings left over from a crash mid-cast
       poleWas = not hasPole()      -- so the first look counts as a change
       onEquip()
+      if cvarGet("ActionButtonUseKeyDown") == "0" and not keyDownSaid then
+        keyDownSaid = true
+        say("the game is set to act when a key comes up, so the fishing key does too. To act on the press, turn on \"Cast action keybinds on key down\" in the game's options.")
+      end
       if ForeverAnglerDB and ForeverAnglerDB.enabled and DB.enabled and (ForeverAnglerDB.key or "F") == DB.key then
         say("Forever Angler's one-key fishing is on the same key (" .. DB.key .. "). Type /angler off so the two don't fight over it.")
       end
@@ -796,8 +881,12 @@ ev:SetScript("OnEvent", function(_, e, a1, a2, a3)
   elseif e == "PLAYER_REGEN_DISABLED" then
     ClearOverrideBindings(owner)       -- in a fight the key is yours again
     mode = nil
+    eatPressedAt, eatStartedAt = nil, nil   -- a meal a fight broke into doesn't count against the food
   elseif e == "PLAYER_REGEN_ENABLED" then
-    C_Timer.After(0.2, update)
+    C_Timer.After(0.2, function()
+      if not channeling then softTarget(false) end   -- settings that couldn't go back in the fight
+      update()
+    end)
   elseif e == "PLAYER_EQUIPMENT_CHANGED" then
     C_Timer.After(0.2, onEquip)
   elseif e == "UNIT_INVENTORY_CHANGED" or e == "UNIT_AURA" or e == "BAG_UPDATE_DELAYED" then
@@ -805,8 +894,7 @@ ev:SetScript("OnEvent", function(_, e, a1, a2, a3)
       lureTries = 0
       if applying then applying = false; cue("done") end
     end
-    if eatUntil and hasBuff(WELL_FED) then eatUntil = nil; cue("done") end
-    if not channeling then update() end
+    if not channeling then update() end      -- update() looks at the meal
   elseif e == "SKILL_LINES_CHANGED" then
     refresh()
   elseif e == "LOOT_READY" then

@@ -8,7 +8,7 @@ With a fishing pole equipped and out of combat, each press of your fishing key d
 
 1. Line is out: picks up the bobber.
 2. Pole has no lure: puts a lure on.
-3. No Well Fed buff: eats fishing food. The key waits out the meal so a press can't interrupt it.
+3. No Well Fed buff: eats fishing food. The key waits while you eat, until Well Fed comes, so a press can't interrupt it. If you stand up or move before then, the next press eats again.
 4. Otherwise: casts.
 
 Every action takes a key press of your own; the addon only decides what the next press does.
