@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: ForeverArmoury Fishing
+## Notes: One key for fishing: puts a lure on, eats fishing food, casts and picks up the bobber. Counts the catch and times the session. /faf
+## Version: 1.0.0
+## OptionalDeps: Auctionator
+## SavedVariables: ForeverArmouryFishingDB
+
+ForeverArmouryFishing.lua

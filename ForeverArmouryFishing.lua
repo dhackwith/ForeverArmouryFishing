@@ -1,0 +1,940 @@
+-- ForeverArmouryFishing: one key for fishing in WoW Forever.
+-- Each press does one thing, the first that applies:
+--   1. line is out            -> pick up the bobber
+--   2. pole has no lure       -> put a lure on
+--   3. no Well Fed buff       -> eat fishing food
+--   4. otherwise              -> cast Fishing
+-- A small window counts the catch and times the session.
+
+local ADDON = ...
+local DB
+
+local DEFAULTS = {
+  enabled = true, key = "F",
+  lure = "auto",      -- "auto", "off" or an item id
+  food = "auto",      -- "auto", "off" or an item id
+  autoLoot = true, shown = true,
+  session = { state = "idle", elapsed = 0, casts = 0, catches = 0, away = 0, fish = {} },
+}
+
+-- lures, best first: item id, Fishing skill needed to use it
+local LURES = { { 6533, 100 }, { 6532, 100 }, { 7307, 100 }, { 6530, 50 }, { 6811, 50 }, { 6529, 0 } }
+-- foods that give Fishing skill, best first: item id, level needed
+local FOODS = { { 8957, 45 }, { 13930, 35 }, { 4594, 25 }, { 4593, 15 }, { 5476, 5 }, { 6316, 5 } }
+local LURE_BONUS = { [263] = 25, [264] = 50, [265] = 75, [266] = 100 }   -- by the pole's lure enchant
+local WELL_FED = "Well Fed"
+local EAT_SECONDS = 11          -- the buff comes after 10 seconds of eating
+
+local function spellName(id)
+  return (C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(id)) or (GetSpellInfo and GetSpellInfo(id))
+end
+local FISHING = spellName(7620) or "Fishing"
+local ESCAPED = ERR_FISH_ESCAPED or "Your fish got away!"
+
+local function say(msg) print("|cff66c2ffForeverArmoury Fishing:|r " .. msg) end
+
+------------------------------------------------------------------------
+-- game helpers
+------------------------------------------------------------------------
+local function cvarGet(n) return (C_CVar and C_CVar.GetCVar and C_CVar.GetCVar(n)) or (GetCVar and GetCVar(n)) end
+local function cvarSet(n, v)
+  if v == nil or cvarGet(n) == nil then return end
+  if C_CVar and C_CVar.SetCVar then pcall(C_CVar.SetCVar, n, tostring(v)) else pcall(SetCVar, n, tostring(v)) end
+end
+local function itemCount(id)
+  return (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(id)) or (GetItemCount and GetItemCount(id)) or 0
+end
+local function itemInstant(id)
+  if C_Item and C_Item.GetItemInfoInstant then return C_Item.GetItemInfoInstant(id) end
+  if GetItemInfoInstant then return GetItemInfoInstant(id) end
+end
+local function itemName(id)
+  local n = (C_Item and C_Item.GetItemInfo and C_Item.GetItemInfo(id)) or (GetItemInfo and GetItemInfo(id))
+  return n or ("item " .. id)
+end
+local function hasPole()
+  local id = GetInventoryItemID("player", 16)
+  if not id then return false end
+  local _, _, _, _, _, class, sub = itemInstant(id)
+  return class == 2 and sub == 20
+end
+local function lureOn() return GetWeaponEnchantInfo() == true end
+-- Your buffs. In a fight (and wherever else the game keeps auras secret) an addon may not read
+-- them, and trying raises an error: there the last reading is used instead.
+local function aurasReadable()
+  if InCombatLockdown() then return false end
+  if C_Secrets and C_Secrets.ShouldAurasBeSecret then
+    local ok, secret = pcall(C_Secrets.ShouldAurasBeSecret)
+    if not ok or secret then return false end
+  end
+  return true
+end
+local buffCache, buffCacheAt = { byName = {}, n = 0 }, -1
+local function buffs()
+  local now = GetTime()
+  if now - buffCacheAt < 0.3 or not aurasReadable() then return buffCache end
+  local fresh = { byName = {}, n = 0 }     -- name -> when it runs out (0: it doesn't), and how many there are
+  local ok = pcall(function()
+    for i = 1, 40 do
+      local n, expires
+      if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+        local a = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
+        if a then n, expires = a.name, a.expirationTime end
+      elseif UnitBuff then
+        local _
+        n, _, _, _, _, expires = UnitBuff("player", i)
+      end
+      if not n then break end
+      fresh.byName[n] = type(expires) == "number" and expires or 0
+      fresh.n = i
+    end
+  end)
+  if ok then buffCache, buffCacheAt = fresh, now end
+  return buffCache
+end
+local function hasBuff(name) return buffs().byName[name] ~= nil end
+-- seconds a buff of yours has left; nil when you don't have it
+local function buffLeft(name)
+  local expires = buffs().byName[name]
+  if expires == nil then return nil end
+  return expires > 0 and math.max(0, expires - GetTime()) or 0
+end
+local function fishingSkill()
+  -- this client lists professions the newer way; the skill list is the older clients' way
+  if GetProfessions and GetProfessionInfo then
+    local _, _, _, fish = GetProfessions()
+    if fish then
+      local _, _, rank, _, _, _, _, bonus = GetProfessionInfo(fish)
+      if type(rank) == "number" then return rank, type(bonus) == "number" and bonus or 0 end
+    end
+  end
+  if not (GetNumSkillLines and GetSkillLineInfo) then return nil end
+  for i = 1, GetNumSkillLines() do
+    local name, _, _, rank, _, bonus = GetSkillLineInfo(i)
+    if name == FISHING then return rank, bonus or 0 end
+  end
+end
+
+-- What gear, the lure and buffs add to Fishing. The game's own bonus number is 0 on this client,
+-- so it is read from the tooltips: "Equip: Increased Fishing +35.", "Fishing Lure (+75 Fishing Skill)",
+-- "... gain 18 Fishing Skill".
+local scanTip
+local function tooltipLines(kind, a)
+  if C_TooltipInfo then
+    local data
+    if kind == "inv" and C_TooltipInfo.GetInventoryItem then data = C_TooltipInfo.GetInventoryItem("player", a)
+    elseif kind == "buff" and C_TooltipInfo.GetUnitBuff then data = C_TooltipInfo.GetUnitBuff("player", a) end
+    if data and data.lines then
+      local out = {}
+      for _, l in ipairs(data.lines) do out[#out + 1] = l.leftText end
+      return out
+    end
+  end
+  scanTip = scanTip or CreateFrame("GameTooltip", "ForeverArmouryFishingScan", nil, "GameTooltipTemplate")
+  scanTip:SetOwner(WorldFrame, "ANCHOR_NONE"); scanTip:ClearLines()
+  if kind == "inv" then scanTip:SetInventoryItem("player", a) else scanTip:SetUnitBuff("player", a) end
+  local out = {}
+  for i = 1, scanTip:NumLines() do
+    local fs = _G["ForeverArmouryFishingScanTextLeft" .. i]
+    out[#out + 1] = fs and fs:GetText()
+  end
+  return out
+end
+local function fishingLines(kind, a)
+  local ok, lines = pcall(tooltipLines, kind, a)
+  local out = {}
+  if ok and type(lines) == "table" then
+    for _, t in ipairs(lines) do
+      if type(t) == "string" and t:find(FISHING, 1, true) and not t:find("^Requires") then out[#out + 1] = t end
+    end
+  end
+  return out
+end
+local bonusAt, bonusWas = 0, nil
+local function fishingBonuses()
+  local now = GetTime()
+  if bonusWas and now - bonusAt < 1 then return bonusWas end
+  local gear, lure, buffs_ = 0, 0, 0
+  for slot = 1, 19 do
+    if GetInventoryItemID("player", slot) then
+      for _, t in ipairs(fishingLines("inv", slot)) do
+        if t:find("Lure", 1, true) then
+          if slot == 16 then lure = tonumber(t:match("(%d+)")) or 0 end    -- the lure on the pole
+        else
+          gear = gear + (tonumber(t:match("%+%s*(%d+)")) or 0)
+        end
+      end
+    end
+  end
+  if lureOn() then
+    local _, _, _, enchant = GetWeaponEnchantInfo()
+    lure = LURE_BONUS[enchant or 0] or lure
+  else
+    lure = 0
+  end
+  if aurasReadable() then
+    for i = 1, buffs().n do
+      for _, t in ipairs(fishingLines("buff", i)) do
+        buffs_ = buffs_ + (tonumber(t:match("(%d+)")) or 0)
+        break
+      end
+    end
+  elseif bonusWas then
+    buffs_ = bonusWas.buffs       -- can't be read now: as it last was
+  end
+  bonusAt, bonusWas = now, { gear = gear, lure = lure, buffs = buffs_ }
+  return bonusWas
+end
+
+local skipLure, skipFood = false, false   -- given up on for now (it kept failing)
+local function pickLure()
+  if DB.lure == "off" or skipLure then return nil end
+  if type(DB.lure) == "number" then return itemCount(DB.lure) > 0 and DB.lure or nil end
+  local skill = fishingSkill()
+  for _, l in ipairs(LURES) do
+    if itemCount(l[1]) > 0 and (not skill or skill >= l[2]) then return l[1] end
+  end
+end
+local function pickFood()
+  if DB.food == "off" or skipFood then return nil end
+  if type(DB.food) == "number" then return itemCount(DB.food) > 0 and DB.food or nil end
+  local level = UnitLevel("player") or 60
+  for _, f in ipairs(FOODS) do
+    if itemCount(f[1]) > 0 and level >= f[2] then return f[1] end
+  end
+end
+
+------------------------------------------------------------------------
+-- the key
+------------------------------------------------------------------------
+local owner = CreateFrame("Frame", "ForeverArmouryFishingBinds", UIParent)
+local function secureButton(name)
+  local b = CreateFrame("Button", name, UIParent, "SecureActionButtonTemplate")
+  b:RegisterForClicks("AnyUp", "AnyDown")
+  return b
+end
+local castBtn = secureButton("ForeverArmouryFishingCast")
+castBtn:SetAttribute("type", "spell")
+castBtn:SetAttribute("spell", FISHING)
+local lureBtn = secureButton("ForeverArmouryFishingLure")
+lureBtn:SetAttribute("type", "macro")
+local foodBtn = secureButton("ForeverArmouryFishingFood")
+foodBtn:SetAttribute("type", "macro")
+local waitBtn = CreateFrame("Button", "ForeverArmouryFishingWait", UIParent)   -- does nothing: the key while you eat
+waitBtn:RegisterForClicks("AnyUp")
+
+local channeling = false
+local eatUntil               -- eating: the key waits until this moment
+local applying = false       -- a lure is going on
+
+-- A sound when a lure or a meal starts and another when it is done, on the Master channel so they
+-- are heard whatever the effects and music volumes are.
+-- Quiet interface sounds, none of them one the game uses for whispers or alerts.
+local SOUNDS = { bag = 862, click = 856, ping = 3175, coin = 120, quest = 878, auction = 5274, ready = 8960 }
+local CUES = { start = "bag", done = "ping" }
+local function cue(kind)
+  if not (DB and DB.sound ~= false and PlaySound) then return end
+  local name = DB.cues and DB.cues[kind] or CUES[kind]
+  pcall(PlaySound, SOUNDS[name] or SOUNDS[CUES[kind]], "Master")
+end
+local mode                   -- what the key does now: "bobber", "lure", "food", "wait", "cast" or nil
+local savedCVars
+local refresh                -- the window's redraw, set further down
+
+local SOFT = { SoftTargetInteract = 3, SoftTargetInteractArc = 2, SoftTargetInteractRange = 30,
+               SoftTargetIconGameObject = 1, SoftTargetIconInteract = 1 }
+local function softTarget(on)
+  if on then
+    if not savedCVars then
+      savedCVars = {}
+      for n in pairs(SOFT) do savedCVars[n] = cvarGet(n) end
+    end
+    for n, v in pairs(SOFT) do cvarSet(n, v) end
+  elseif savedCVars then
+    for n, v in pairs(savedCVars) do cvarSet(n, v) end
+    savedCVars = nil
+  end
+end
+
+local function update()
+  if InCombatLockdown() then return end
+  ClearOverrideBindings(owner)
+  mode = nil
+  if not DB or not DB.enabled or not hasPole() then
+    if refresh then refresh() end
+    return
+  end
+  local key = DB.key
+  if eatUntil and GetTime() >= eatUntil then
+    eatUntil = nil
+    if hasBuff(WELL_FED) then cue("done") end
+  end
+  if channeling then
+    mode = "bobber"
+    softTarget(true)      -- the bobber has to be the thing the interact key reaches
+    SetOverrideBinding(owner, true, key, "INTERACTTARGET")
+  else
+    local lure = not lureOn() and pickLure()
+    local food = not lure and not eatUntil and not hasBuff(WELL_FED) and pickFood()
+    if lure then
+      mode = "lure"
+      lureBtn:SetAttribute("macrotext", "/use item:" .. lure .. "\n/use 16")
+      SetOverrideBindingClick(owner, true, key, "ForeverArmouryFishingLure")
+    elseif food then
+      mode = "food"
+      foodBtn:SetAttribute("macrotext", "/use item:" .. food)
+      SetOverrideBindingClick(owner, true, key, "ForeverArmouryFishingFood")
+    elseif eatUntil then
+      mode = "wait"
+      SetOverrideBindingClick(owner, true, key, "ForeverArmouryFishingWait")
+    else
+      mode = "cast"
+      SetOverrideBindingClick(owner, true, key, "ForeverArmouryFishingCast")
+    end
+  end
+  if refresh then refresh() end
+end
+
+-- a lure that keeps failing (wrong skill, an error) must not hold the key for good
+local lureTries, lureAt = 0, 0
+lureBtn:SetScript("PreClick", function()
+  local now = GetTime()
+  if now - lureAt < 7 then return end       -- the same try: putting a lure on takes a few seconds
+  lureAt = now
+  lureTries = lureTries + 1
+  if lureTries > 3 then
+    skipLure = true
+    say("the lure didn't go on after 3 tries, so the key leaves lures alone. /faf lure auto to try again.")
+    C_Timer.After(0, update)
+  else
+    applying = true
+    cue("start")
+  end
+end)
+
+local foodTries = 0
+foodBtn:SetScript("PreClick", function()
+  if eatUntil then return end
+  eatUntil = GetTime() + EAT_SECONDS
+  cue("start")
+  C_Timer.After(0.1, update)
+  C_Timer.After(EAT_SECONDS + 0.3, function()
+    if not hasBuff(WELL_FED) then
+      foodTries = foodTries + 1
+      if foodTries >= 2 then
+        skipFood = true
+        say("no Well Fed buff after eating twice, so the key leaves food alone. /faf food auto to try again.")
+      end
+    else
+      foodTries = 0
+    end
+    update()
+  end)
+end)
+
+local waitSaid = 0
+waitBtn:SetScript("OnClick", function()
+  local now = GetTime()
+  if eatUntil and now - waitSaid > 3 then
+    waitSaid = now
+    say(("eating, %d seconds to go."):format(math.max(0, math.ceil(eatUntil - now))))
+  end
+end)
+
+------------------------------------------------------------------------
+-- the session: catch and timer
+------------------------------------------------------------------------
+local function S() return DB.session end
+
+local function sessionReset()
+  DB.session = { state = "idle", elapsed = 0, casts = 0, catches = 0, away = 0, fish = {} }
+end
+
+local RECENT = 7        -- how many kinds of fish the icon row shows
+-- What a clam, a crate or a trunk caught this session holds counts as the session's too. The item
+-- just opened from the bags is noted, and loot that follows it within a few seconds is its contents.
+local openedName, openedAt = nil, 0
+local function noteOpened(bag, slot)
+  local getID = (C_Container and C_Container.GetContainerItemID) or GetContainerItemID
+  local ok, id = pcall(getID, bag, slot)
+  if ok and id then openedName, openedAt = itemName(id), GetTime() end
+end
+if C_Container and C_Container.UseContainerItem then pcall(hooksecurefunc, C_Container, "UseContainerItem", noteOpened) end
+if UseContainerItem then pcall(hooksecurefunc, "UseContainerItem", noteOpened) end
+-- Is the loot now open what an item held? true and the item's name when it is one caught this
+-- session; true alone when the game says the loot is an item's and a pole is on (the opening
+-- wasn't seen); false otherwise.
+local function openedLoot()
+  local s = S()
+  if s.state ~= "running" then return false end
+  if openedName and GetTime() - openedAt < 3 and s.fish[openedName] then return true, openedName end
+  if hasPole() and GetLootSourceInfo and GetNumLootItems() > 0 then
+    local ok, guid = pcall(GetLootSourceInfo, 1)
+    if ok and type(guid) == "string" and guid:find("^Item%-") then return true end
+  end
+  return false
+end
+
+local lootSeen = false
+-- from: nil for a catch; otherwise loot out of an opened item, whose name it is when known
+local function recordLoot(opened, from)
+  if lootSeen then return end
+  lootSeen = true
+  local s = S()
+  if s.state == "running" and not opened then s.catches = (s.catches or 0) + 1 end
+  -- the clam or crate opened is used up: its contents take its place in the count
+  local box = opened and from and s.fish[from]
+  if box then
+    box.n = box.n - 1
+    if box.n <= 0 then
+      s.fish[from] = nil
+      for j = #(s.recent or {}), 1, -1 do
+        if s.recent[j].name == from then table.remove(s.recent, j) end
+      end
+    end
+  end
+  for i = 1, GetNumLootItems() do
+    local link = GetLootSlotLink(i)
+    local icon, name, qty = GetLootSlotInfo(i)
+    if link and name and s.state == "running" then
+      local f = s.fish[name]
+      if not f then f = { n = 0, icon = icon, link = link }; s.fish[name] = f end
+      f.n = f.n + (tonumber(qty) or 1)
+      -- the icon row: one icon a kind of fish, the kind caught last on the left
+      s.recent = s.recent or {}
+      for j = #s.recent, 1, -1 do
+        if s.recent[j].name == name then table.remove(s.recent, j) end
+      end
+      table.insert(s.recent, 1, { name = name, icon = icon, link = link })
+      s.recent[RECENT + 1] = nil
+    end
+  end
+  if DB.autoLoot and not opened then
+    for i = GetNumLootItems(), 1, -1 do LootSlot(i) end
+  end
+end
+
+------------------------------------------------------------------------
+-- the window
+------------------------------------------------------------------------
+local LINES, W = 12, 270
+local win, P = nil, {}
+
+local function clock(sec)
+  sec = math.floor(sec)
+  return ("%d:%02d:%02d"):format(math.floor(sec / 3600), math.floor(sec / 60) % 60, sec % 60)
+end
+
+local MODE_TEXT = { bobber = "pick up the bobber", lure = "put a lure on", food = "eat fishing food",
+                    wait = "eating", cast = "cast" }
+
+-- What the session's catch would fetch: Auctionator's price for each item (from your own scans at
+-- the auction house), the vendor's price for what it has no price for.
+local function money(copper)
+  copper = math.floor(copper + 0.5)
+  if GetCoinTextureString then return GetCoinTextureString(copper) end
+  return ("%dg %ds %dc"):format(math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100)
+end
+local function sessionValue()
+  local api = Auctionator and Auctionator.API and Auctionator.API.v1
+  if not (api and api.GetAuctionPriceByItemLink) then return nil end
+  local total, vendor = 0, 0
+  for _, f in pairs(S().fish) do
+    local ok, price = pcall(api.GetAuctionPriceByItemLink, ADDON, f.link)
+    if ok and type(price) == "number" and price > 0 then
+      total = total + price * f.n
+    else
+      local sell = select(11, (C_Item and C_Item.GetItemInfo or GetItemInfo)(f.link))
+      total = total + (tonumber(sell) or 0) * f.n
+      vendor = vendor + 1
+    end
+  end
+  return total, vendor
+end
+
+-- the lure on the pole and how long it has left
+local function lureClock()
+  if not P.lure then return end
+  local on, ms = GetWeaponEnchantInfo()
+  if on == true and hasPole() and type(ms) == "number" then
+    local sec = math.floor(ms / 1000)
+    P.lure:SetText(("Lure %d:%02d"):format(math.floor(sec / 60), sec % 60))
+    if sec < 60 then P.lure:SetTextColor(1, 0.35, 0.3) else P.lure:SetTextColor(0.5, 0.9, 0.5) end
+  else
+    P.lure:SetText(hasPole() and "No lure" or "")
+    P.lure:SetTextColor(0.6, 0.6, 0.6)
+  end
+  -- and the food buff
+  local left = buffLeft(WELL_FED)
+  if left then
+    local sec = math.floor(left)
+    P.food:SetText(("Food %d:%02d"):format(math.floor(sec / 60), sec % 60))
+    if sec < 60 then P.food:SetTextColor(1, 0.35, 0.3) else P.food:SetTextColor(0.5, 0.9, 0.5) end
+  else
+    P.food:SetText(eatUntil and "Eating" or "No food")
+    P.food:SetTextColor(0.6, 0.6, 0.6)
+  end
+end
+
+refresh = function()
+  if not win or not win:IsShown() then return end
+  local s = S()
+  P.time:SetText(clock(s.elapsed))
+  if s.state == "running" then P.time:SetTextColor(1, 1, 1) else P.time:SetTextColor(0.6, 0.6, 0.6) end
+  P.toggle:SetText(s.state == "running" and "Stop" or "Start")
+  lureClock()
+  -- short enough for the button: ALT-CTRL-SHIFT-F12 reads A-C-S-F12 (the tooltip has it in full)
+  local short = DB.key:gsub("ALT%-", "A-"):gsub("CTRL%-", "C-"):gsub("SHIFT%-", "S-")
+  P.key:SetText(P.capturing and "Press a key" or ("Key: " .. short))
+  P.next:SetText(mode and ("Next press: " .. MODE_TEXT[mode]) or (hasPole() and "Key off" or "No fishing pole on"))
+  local list = {}
+  for name, f in pairs(s.fish) do list[#list + 1] = { name = name, n = f.n, icon = f.icon } end
+  table.sort(list, function(a, b) if a.n ~= b.n then return a.n > b.n end return a.name < b.name end)
+  local caught = s.catches or 0
+  P.col[1]:SetText(s.casts)
+  P.col[2]:SetText(caught)
+  P.col[3]:SetText(s.away)
+  P.col[4]:SetText(s.elapsed > 60 and math.floor(caught / s.elapsed * 3600 + 0.5) or "-")
+  local rank = fishingSkill()
+  if rank then
+    local b = fishingBonuses()
+    local bonus = b.gear + b.lure + b.buffs
+    P.skill:SetText(("Fishing %d |cff40ff40+ %d|r = |cffffffff%d|r"):format(rank, bonus, rank + bonus))
+    P.skillFrom:SetText(("gear +%d, lure +%d, food and buffs +%d"):format(b.gear, b.lure, b.buffs))
+  else
+    P.skill:SetText("Fishing not learned"); P.skillFrom:SetText("")
+  end
+  local used = 0
+  for i = 1, LINES do
+    local row, line = list[i], P.lines[i]
+    if row and (i < LINES or #list == LINES) then
+      line:SetText(("|T%s:14|t %s  |cffffffffx%d|r"):format(tostring(row.icon or 134400), row.name, row.n))
+      line:Show(); used = i
+    elseif row then
+      line:SetText(("and %d more kinds"):format(#list - LINES + 1))
+      line:Show(); used = i
+    else
+      line:Hide()
+    end
+  end
+  local value, vendor = sessionValue()
+  if not value then
+    P.value:SetText("Value: needs the Auctionator addon")
+  else
+    local hourly = s.elapsed > 60 and ("   " .. money(value / s.elapsed * 3600) .. " an hour") or ""
+    local note = vendor > 0 and ("  |cff999999(" .. vendor .. " at vendor)|r") or ""
+    P.value:SetText("Value " .. money(value) .. hourly .. note)
+  end
+  if not s.recent then      -- a session from before the row was kept by kind: the most caught first
+    s.recent = {}
+    for i = 1, math.min(RECENT, #list) do
+      local f = s.fish[list[i].name]
+      s.recent[i] = { name = list[i].name, icon = f.icon, link = f.link }
+    end
+  end
+  for i = 1, RECENT do
+    local r, b = s.recent and s.recent[i], P.recent[i]
+    if r then
+      b.icon:SetTexture(r.icon or 134400)
+      local f = s.fish[r.name]
+      b.count:SetText(f and f.n or "")
+      b.link = r.link
+      b:Show()
+    else
+      b.link = nil
+      b:Hide()
+    end
+  end
+  win:SetHeight(204 + used * 16)
+end
+
+local function build()
+  win = CreateFrame("Frame", "ForeverArmouryFishingWindow", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
+  win:SetSize(W, 204)
+  win:Hide()
+  win:SetFrameStrata("MEDIUM")
+  win:SetClampedToScreen(true)
+  win:SetMovable(true); win:EnableMouse(true); win:RegisterForDrag("LeftButton")
+  win:SetScript("OnDragStart", win.StartMoving)
+  win:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local point, _, rel, x, y = self:GetPoint(1)
+    DB.pos = { point, rel, x, y }
+  end)
+  if win.SetBackdrop then
+    win:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+                      edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 14,
+                      insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+    win:SetBackdropColor(0, 0, 0, 0.85)
+    win:SetBackdropBorderColor(0.4, 0.6, 0.8, 1)
+  end
+  local pos = DB.pos
+  if pos then win:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4]) else win:SetPoint("RIGHT", UIParent, "RIGHT", -120, 0) end
+
+  local title = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  title:SetPoint("TOPLEFT", 10, -8); title:SetText("ForeverArmoury Fishing")
+  local close = CreateFrame("Button", nil, win, "UIPanelCloseButton")
+  close:SetSize(24, 24); close:SetPoint("TOPRIGHT", -2, -2)
+  close:SetScript("OnClick", function() DB.shown = false; win:Hide() end)
+
+  -- Key: click it, then press the key (with Shift, Ctrl or Alt if you like) that does everything
+  P.key = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  P.key:SetSize(88, 18); P.key:SetPoint("TOPRIGHT", -28, -5)
+  P.key:EnableKeyboard(false)
+  local MODIFIERS = { LSHIFT = true, RSHIFT = true, LCTRL = true, RCTRL = true, LALT = true, RALT = true,
+                      LMETA = true, RMETA = true, UNKNOWN = true }
+  local capture
+  local function onKey(_, k)
+    if not P.capturing or MODIFIERS[k] then return end
+    if k == "ESCAPE" or InCombatLockdown() then capture(false) return end
+    DB.key = (IsAltKeyDown() and "ALT-" or "") .. (IsControlKeyDown() and "CTRL-" or "")
+             .. (IsShiftKeyDown() and "SHIFT-" or "") .. k
+    say("the fishing key is " .. DB.key .. ".")
+    capture(false)
+    update()
+  end
+  -- the button listens to the keyboard only while it waits for the new key: a frame with a key
+  -- script takes every key press, so the script is there only then
+  capture = function(on)
+    P.capturing = on
+    P.key:SetScript("OnKeyDown", on and onKey or nil)
+    P.key:EnableKeyboard(on)
+    if on and P.key.SetPropagateKeyboardInput then pcall(P.key.SetPropagateKeyboardInput, P.key, false) end
+    refresh()
+  end
+  P.key:SetScript("OnClick", function()
+    if InCombatLockdown() then say("not in a fight.") return end
+    capture(not P.capturing)
+  end)
+  P.key:SetScript("OnHide", function() if P.capturing then capture(false) end end)
+  P.key:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText("Fishing key: " .. DB.key .. "\nClick, then press the key that does everything:\nlure, food, cast and bobber. Escape cancels.", 1, 1, 1)
+    GameTooltip:Show()
+  end)
+  P.key:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  P.time = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+  P.time:SetPoint("TOPLEFT", 10, -28)
+
+  P.toggle = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  P.toggle:SetSize(52, 20); P.toggle:SetPoint("TOPRIGHT", -62, -26)
+  P.toggle:SetScript("OnClick", function()
+    local s = S()
+    s.state = (s.state == "running") and "stopped" or "running"
+    refresh()
+  end)
+  P.reset = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  P.reset:SetSize(52, 20); P.reset:SetPoint("TOPRIGHT", -8, -26); P.reset:SetText("Reset")
+  P.reset:SetScript("OnClick", function() sessionReset(); refresh() end)
+
+  P.next = win:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  P.next:SetPoint("TOPLEFT", 10, -52); P.next:SetJustifyH("LEFT")
+  P.lure = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  P.lure:SetPoint("TOPRIGHT", -10, -52); P.lure:SetJustifyH("RIGHT")
+  P.food = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  P.food:SetPoint("TOPRIGHT", -10, -69); P.food:SetJustifyH("RIGHT")
+  -- skill: your own, what gear and consumables add, and the two together
+  P.skill = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  P.skill:SetPoint("TOPLEFT", 10, -68); P.skill:SetJustifyH("LEFT")
+  P.skillFrom = win:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  P.skillFrom:SetPoint("TOPLEFT", 10, -84); P.skillFrom:SetJustifyH("LEFT")
+
+  -- casts, caught, got away, an hour
+  P.col = {}
+  -- the labels differ in length, so equal columns leave unequal gaps between them: instead the row
+  -- runs from the left text edge to the right one with the same gap between every two labels,
+  -- and each number sits centred over its label
+  local labels, sum = {}, 0
+  for i, label in ipairs({ "Casts", "Caught", "Got away", "Per hour" }) do
+    local t = win:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    t:SetText(label)
+    labels[i] = t
+    sum = sum + t:GetStringWidth()
+  end
+  local gap, x = ((W - 20) - sum) / (#labels - 1), 10
+  for i, t in ipairs(labels) do
+    t:SetPoint("TOPLEFT", x, -118)
+    x = x + t:GetStringWidth() + gap
+    local n = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+    n:SetPoint("BOTTOM", t, "TOP", 0, 3)
+    P.col[i] = n
+  end
+
+  -- what the catch is worth at the auction house
+  P.value = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  P.value:SetPoint("TOPLEFT", 10, -136); P.value:SetJustifyH("LEFT")
+
+  -- one icon a kind of fish with the session's count on it, the kind caught last on the left:
+  -- hover one for the item's tooltip
+  P.recent = {}
+  for i = 1, RECENT do
+    local b = CreateFrame("Frame", nil, win)
+    b:SetSize(30, 30); b:SetPoint("TOPLEFT", 10 + (i - 1) * 36, -154)
+    b:EnableMouse(true)
+    b.icon = b:CreateTexture(nil, "ARTWORK"); b.icon:SetAllPoints(); b.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    b.count = b:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+    b.count:SetPoint("BOTTOMRIGHT", -1, 1)
+    b:SetScript("OnEnter", function(self)
+      if not self.link then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetHyperlink(self.link)
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    b:Hide()
+    P.recent[i] = b
+  end
+
+  P.lines = {}
+  for i = 1, LINES do
+    local l = win:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    l:SetPoint("TOPLEFT", 10, -176 - i * 16); l:SetJustifyH("LEFT"); l:SetWidth(W - 20); l:SetWordWrap(false)
+    P.lines[i] = l
+  end
+
+  -- the clock, and once a second a look at the lure and the food buff
+  local tick, lureWas, fedWas = 0, nil, nil
+  local driver = CreateFrame("Frame")
+  driver:SetScript("OnUpdate", function(_, dt)
+    local s = S()
+    if s.state == "running" then s.elapsed = s.elapsed + dt end
+    tick = tick + dt
+    if tick < 1 then return end
+    tick = 0
+    local lure, fed = lureOn(), hasBuff(WELL_FED)
+    if lure ~= lureWas or fed ~= fedWas or (eatUntil and GetTime() >= eatUntil) then
+      if lure then
+        lureTries = 0
+        if applying then applying = false; cue("done") end
+      end
+      if fed and eatUntil then eatUntil = nil; cue("done") end
+      lureWas, fedWas = lure, fed
+      if not channeling then update() end
+    end
+    if win:IsShown() then P.time:SetText(clock(s.elapsed)); lureClock() end
+  end)
+end
+
+local function show(v)
+  if v then win:Show(); refresh() else win:Hide() end
+end
+
+------------------------------------------------------------------------
+-- events
+------------------------------------------------------------------------
+local ev = CreateFrame("Frame")
+ev:RegisterEvent("ADDON_LOADED")
+local poleWas = false
+
+-- "Your fish got away!": whichever way the game says it (an event, or the line in the middle of
+-- the screen), counted once
+local escapedAt = 0
+local function gotAway(from, text)
+  if type(text) ~= "string" then return end
+  local hit = text == ESCAPED or text:lower():find("fish got away", 1, true) ~= nil
+  if DB and DB.debug and (hit or text:lower():find("fish", 1, true)) then
+    say(("debug: %s \"%s\" - session %s%s"):format(from, text, S().state, hit and ", a got-away" or ""))
+  end
+  if not hit or S().state ~= "running" or GetTime() - escapedAt < 1 then return end
+  escapedAt = GetTime()
+  S().away = S().away + 1
+  if refresh then refresh() end
+end
+if UIErrorsFrame and hooksecurefunc then
+  pcall(hooksecurefunc, UIErrorsFrame, "AddMessage", function(_, text) gotAway("screen", text) end)
+end
+
+local function onEquip()
+  local pole = hasPole()
+  if pole ~= poleWas then
+    poleWas = pole
+    if not pole then softTarget(false) end
+    if DB.shown then show(pole) end
+  end
+  update()
+end
+
+ev:SetScript("OnEvent", function(_, e, a1, a2, a3)
+  if e == "ADDON_LOADED" then
+    if a1 ~= ADDON then return end
+    ForeverArmouryFishingDB = ForeverArmouryFishingDB or {}
+    DB = ForeverArmouryFishingDB
+    for k, v in pairs(DEFAULTS) do if DB[k] == nil then DB[k] = v end end
+    if type(DB.session) ~= "table" or type(DB.session.fish) ~= "table" then sessionReset() end
+    if S().recent and S().recent[1] and not S().recent[1].name then S().recent = nil end   -- the row as it was kept before
+    if DB.v ~= 2 then      -- earlier versions stopped the session at every reload: let the next cast pick it up
+      DB.v = 2
+      if S().state == "stopped" then S().state = "paused" end
+    end
+    if S().state == "running" then S().state = "paused" end    -- the clock doesn't run while you were away: the next cast picks it up
+    build()
+    for _, name in ipairs({ "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
+                            "PLAYER_EQUIPMENT_CHANGED", "BAG_UPDATE_DELAYED", "LOOT_READY", "LOOT_CLOSED",
+                            "UI_ERROR_MESSAGE", "UI_INFO_MESSAGE", "CHAT_MSG_SYSTEM", "PLAYER_LOGOUT", "SKILL_LINES_CHANGED" }) do pcall(ev.RegisterEvent, ev, name) end
+    for _, name in ipairs({ "UNIT_SPELLCAST_CHANNEL_START", "UNIT_SPELLCAST_CHANNEL_STOP", "UNIT_INVENTORY_CHANGED",
+                            "UNIT_AURA" }) do pcall(ev.RegisterUnitEvent, ev, name, "player") end
+  elseif e == "PLAYER_ENTERING_WORLD" then
+    C_Timer.After(1, function()
+      poleWas = not hasPole()      -- so the first look counts as a change
+      onEquip()
+      if ForeverAnglerDB and ForeverAnglerDB.enabled and DB.enabled and (ForeverAnglerDB.key or "F") == DB.key then
+        say("Forever Angler's one-key fishing is on the same key (" .. DB.key .. "). Type /angler off so the two don't fight over it.")
+      end
+    end)
+  elseif e == "UNIT_SPELLCAST_CHANNEL_START" or e == "UNIT_SPELLCAST_CHANNEL_STOP" then
+    if not a3 or spellName(a3) ~= FISHING then return end
+    channeling = (e == "UNIT_SPELLCAST_CHANNEL_START")
+    if channeling then
+      local s = S()
+      if s.state == "idle" or s.state == "paused" then s.state = "running" end   -- a cast starts the clock, unless you pressed Stop
+      if s.state == "running" then s.casts = s.casts + 1 end
+    else
+      softTarget(false)
+    end
+    update()
+  elseif e == "PLAYER_REGEN_DISABLED" then
+    ClearOverrideBindings(owner)       -- in a fight the key is yours again
+    mode = nil
+  elseif e == "PLAYER_REGEN_ENABLED" then
+    C_Timer.After(0.2, update)
+  elseif e == "PLAYER_EQUIPMENT_CHANGED" then
+    C_Timer.After(0.2, onEquip)
+  elseif e == "UNIT_INVENTORY_CHANGED" or e == "UNIT_AURA" or e == "BAG_UPDATE_DELAYED" then
+    if lureOn() then
+      lureTries = 0
+      if applying then applying = false; cue("done") end
+    end
+    if eatUntil and hasBuff(WELL_FED) then eatUntil = nil; cue("done") end
+    if not channeling then update() end
+  elseif e == "SKILL_LINES_CHANGED" then
+    refresh()
+  elseif e == "LOOT_READY" then
+    if IsFishingLoot and IsFishingLoot() then
+      recordLoot(); refresh()
+    else
+      local opened, from = openedLoot()
+      if opened then recordLoot(true, from); refresh() end
+    end
+  elseif e == "LOOT_CLOSED" then
+    lootSeen = false
+  elseif e == "UI_ERROR_MESSAGE" or e == "UI_INFO_MESSAGE" or e == "CHAT_MSG_SYSTEM" then
+    gotAway(e, a1); gotAway(e, a2)
+  elseif e == "PLAYER_LOGOUT" then
+    softTarget(false)
+  end
+end)
+
+------------------------------------------------------------------------
+-- /faf
+------------------------------------------------------------------------
+local function setItem(field, arg, list)
+  if arg == "" then
+    local v = DB[field]
+    say(field .. ": " .. (type(v) == "number" and itemName(v) or v))
+    return
+  end
+  if arg == "auto" or arg == "off" then
+    DB[field] = arg
+  else
+    local id = tonumber(arg:match("item:(%d+)") or arg)
+    if not id then
+      for _, row in ipairs(list) do
+        if itemName(row[1]):lower() == arg:lower() then id = row[1] break end
+      end
+    end
+    if not id then say("shift-click the item into the chat line after /faf " .. field .. ", or use auto or off.") return end
+    DB[field] = id
+  end
+  if field == "lure" then skipLure = false; lureTries = 0 else skipFood = false; foodTries = 0 end
+  local v = DB[field]
+  say(field .. ": " .. (type(v) == "number" and itemName(v) or v))
+  update()
+end
+
+SLASH_FAFISHING1, SLASH_FAFISHING2 = "/faf", "/fafishing"
+SlashCmdList.FAFISHING = function(msg)
+  msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  local cmd, arg = msg:match("^(%S*)%s*(.-)$")
+  cmd = cmd:lower()
+  if cmd == "key" and arg ~= "" then
+    if InCombatLockdown() then say("not in a fight.") return end
+    DB.key = arg:upper()
+    say("the fishing key is " .. DB.key .. ".")
+    update()
+  elseif cmd == "on" or cmd == "off" then
+    if InCombatLockdown() then say("not in a fight.") return end
+    DB.enabled = (cmd == "on")
+    say("the fishing key is " .. cmd .. ".")
+    update()
+  elseif cmd == "lure" then setItem("lure", arg, LURES)
+  elseif cmd == "food" then setItem("food", arg, FOODS)
+  elseif cmd == "loot" and (arg == "on" or arg == "off") then
+    DB.autoLoot = (arg == "on"); say("looting the catch by itself: " .. arg .. ".")
+  elseif cmd == "show" then DB.shown = true; show(true)
+  elseif cmd == "hide" then DB.shown = false; show(false)
+  elseif cmd == "start" then S().state = "running"; refresh()
+  elseif cmd == "stop" then S().state = "stopped"; refresh()
+  elseif cmd == "reset" then sessionReset(); refresh(); say("session cleared.")
+  elseif cmd == "sound" and (arg == "on" or arg == "off") then
+    DB.sound = (arg == "on"); say("sounds for lures and food: " .. arg .. ".")
+    if DB.sound then cue("done") end
+  elseif cmd == "sound" and arg == "test" then
+    say("the start sound, then the done sound.")
+    cue("start"); C_Timer.After(1.5, function() cue("done") end)
+  elseif cmd == "sound" then
+    -- /faf sound start bag, /faf sound done coin
+    local kind, name = arg:lower():match("^(%S+)%s+(%S+)$")
+    if (kind == "start" or kind == "done") and SOUNDS[name] then
+      DB.cues = DB.cues or {}
+      DB.cues[kind] = name
+      say("the " .. kind .. " sound is " .. name .. ".")
+      cue(kind)
+    else
+      say("/faf sound on | off | test, or /faf sound start <name> and /faf sound done <name>. Names: bag, click, ping, coin, quest, auction, ready.")
+    end
+  elseif cmd == "add" then
+    -- /faf add 2 Golden Pearl, /faf add -3 [Big-mouth Clam]: put right what the session missed
+    local n, what = arg:match("^(-?%d+)%s+(.+)$")
+    n = tonumber(n)
+    local info = C_Item and C_Item.GetItemInfo or GetItemInfo
+    local name, link, _, _, _, _, _, _, _, icon
+    if what then name, link, _, _, _, _, _, _, _, icon = info(what) end
+    if not n or n == 0 or not name then
+      say("/faf add <how many> <item>: shift-click the item, or type its name while one is in your bags. A number under 0 takes away.")
+      return
+    end
+    local sess = S()
+    local f = sess.fish[name]
+    if not f then f = { n = 0, icon = icon, link = link }; sess.fish[name] = f end
+    f.n = f.n + n
+    sess.recent = sess.recent or {}
+    for j = #sess.recent, 1, -1 do
+      if sess.recent[j].name == name then table.remove(sess.recent, j) end
+    end
+    if f.n <= 0 then
+      sess.fish[name] = nil
+      say(name .. " is off the session.")
+    else
+      table.insert(sess.recent, 1, { name = name, icon = icon, link = link })
+      sess.recent[RECENT + 1] = nil
+      say(name .. ": " .. f.n .. " this session.")
+    end
+    refresh()
+  elseif cmd == "debug" then
+    DB.debug = not DB.debug
+    say("debug " .. (DB.debug and "on: fishing messages the addon sees are printed here." or "off."))
+  else
+    say("key " .. DB.key .. (DB.enabled and "" or " (off)") .. ". Commands:")
+    print("  /faf key G - change the key")
+    print("  /faf on | off - the fishing key")
+    print("  /faf lure auto | off | [item] - which lure goes on")
+    print("  /faf food auto | off | [item] - which food is eaten")
+    print("  /faf loot on | off - loot the catch by itself")
+    print("  /faf sound on | off | test - a sound when a lure or a meal starts and is done")
+    print("  /faf sound start <name> | done <name> - pick them: bag, click, ping, coin, quest, auction, ready")
+    print("  /faf show | hide - the window")
+    print("  /faf start | stop | reset - the session")
+    print("  /faf add <how many> <item> - add to the session's catch (under 0 takes away)")
+  end
+end
